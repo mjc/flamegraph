@@ -10,8 +10,10 @@ use std::{
     fs::File,
     io::{BufReader, BufWriter, Cursor, Read, Write},
     path::PathBuf,
-    process::{exit, Command, ExitStatus, Stdio},
+    process::{exit, Child, ChildStdout, Command, ExitStatus, Stdio},
     str::FromStr,
+    thread,
+    time::{Duration, Instant},
 };
 
 use anyhow::{anyhow, bail, Context};
@@ -26,6 +28,7 @@ use inferno::collapse::perf::{Folder, Options as CollapseOptions};
 #[cfg(target_os = "macos")]
 use inferno::collapse::xctrace::Folder;
 use inferno::{collapse::Collapse, flamegraph::color::Palette, flamegraph::from_reader};
+use os_pipe::pipe;
 #[cfg(target_os = "macos")]
 use quick_xml::events::Event;
 #[cfg(not(target_os = "macos"))]
@@ -81,6 +84,70 @@ mod arch {
 
     pub const SPAWN_ERROR: &str = "could not spawn perf";
     pub const WAIT_ERROR: &str = "unable to wait for perf child command to exit";
+
+    fn perf_script_spinner() -> ProgressBar {
+        let spinner = ProgressBar::new_spinner().with_prefix("Running perf script");
+        spinner.set_style(
+            ProgressStyle::with_template("{prefix} [{elapsed}]: {spinner:.green}").unwrap(),
+        );
+        spinner.enable_steady_tick(Duration::from_millis(500));
+        spinner
+    }
+
+    fn perf_script_command(
+        perf_output: Option<PathBuf>,
+        script_no_inline: bool,
+        sudo: Option<Option<&str>>,
+    ) -> Command {
+        // We executed `perf record` with sudo, and will be executing `perf script` with sudo,
+        // so that we can resolve privileged kernel symbols from /proc/kallsyms.
+        let perf = env::var("PERF").unwrap_or_else(|_| "perf".to_string());
+        let mut command = sudo_command(&perf, sudo);
+
+        command.arg("script");
+
+        // Force reading perf.data owned by another uid if it happened to be created earlier.
+        command.arg("--force");
+
+        if script_no_inline {
+            command.arg("--no-inline");
+        }
+
+        if let Some(perf_output) = perf_output {
+            command.arg("-i");
+            command.arg(perf_output);
+        }
+
+        command
+    }
+
+    pub struct StreamingOutput {
+        child: Child,
+        stdout: ChildStdout,
+        spinner: ProgressBar,
+    }
+
+    impl StreamingOutput {
+        pub fn stdout(&mut self) -> &mut ChildStdout {
+            &mut self.stdout
+        }
+
+        pub fn wait(self) -> anyhow::Result<()> {
+            let output = self
+                .child
+                .wait_with_output()
+                .context("unable to call perf script")?;
+            self.spinner.finish();
+            if !output.status.success() {
+                bail!(
+                    "unable to run 'perf script': ({}) {}",
+                    output.status,
+                    std::str::from_utf8(&output.stderr)?
+                );
+            }
+            Ok(())
+        }
+    }
 
     pub(crate) fn initial_command(
         workload: Workload,
@@ -174,33 +241,12 @@ mod arch {
         script_no_inline: bool,
         sudo: Option<Option<&str>>,
     ) -> anyhow::Result<Vec<u8>> {
-        // We executed `perf record` with sudo, and will be executing `perf script` with sudo,
-        // so that we can resolve privileged kernel symbols from /proc/kallsyms.
-        let perf = env::var("PERF").unwrap_or_else(|_| "perf".to_string());
-        let mut command = sudo_command(&perf, sudo);
-
-        command.arg("script");
-
-        // Force reading perf.data owned by another uid if it happened to be created earlier.
-        command.arg("--force");
-
-        if script_no_inline {
-            command.arg("--no-inline");
-        }
-
-        if let Some(perf_output) = perf_output {
-            command.arg("-i");
-            command.arg(perf_output);
-        }
+        let mut command = perf_script_command(perf_output, script_no_inline, sudo);
 
         // perf script can take a long time to run. Notify the user that it is running
         // by using a spinner. Note that if this function exits before calling
         // spinner.finish(), then the spinner will be completely removed from the terminal.
-        let spinner = ProgressBar::new_spinner().with_prefix("Running perf script");
-        spinner.set_style(
-            ProgressStyle::with_template("{prefix} [{elapsed}]: {spinner:.green}").unwrap(),
-        );
-        spinner.enable_steady_tick(Duration::from_millis(500));
+        let spinner = perf_script_spinner();
 
         let result = command.output().context("unable to call perf script");
         spinner.finish();
@@ -213,6 +259,30 @@ mod arch {
             );
         }
         Ok(output.stdout)
+    }
+
+    pub fn output_stream(
+        perf_output: Option<PathBuf>,
+        script_no_inline: bool,
+        sudo: Option<Option<&str>>,
+    ) -> anyhow::Result<StreamingOutput> {
+        let mut command = perf_script_command(perf_output, script_no_inline, sudo);
+
+        command.stdout(Stdio::piped()).stderr(Stdio::piped());
+
+        let spinner = perf_script_spinner();
+
+        let mut child = command.spawn().context("unable to call perf script")?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| anyhow!("unable to capture perf script stdout"))?;
+
+        Ok(StreamingOutput {
+            child,
+            stdout,
+            spinner,
+        })
     }
 }
 
@@ -528,6 +598,117 @@ fn print_command(cmd: &Command, verbose: bool) {
     }
 }
 
+fn print_timing(enabled: bool, label: &str, duration: Duration) {
+    if enabled {
+        eprintln!("timing {label}: {:.3}s", duration.as_secs_f64());
+    }
+}
+
+fn should_print_perf_script_hint(perf_script: Duration, total: Duration) -> bool {
+    if total.is_zero() {
+        return false;
+    }
+
+    let perf_ratio = perf_script.as_secs_f64() / total.as_secs_f64();
+    perf_ratio >= 0.6 && perf_script >= Duration::from_millis(500)
+}
+
+fn perf_script_hint_messages(
+    diagnostics_requested: bool,
+    perf_script: Duration,
+    total: Duration,
+    script_no_inline: bool,
+    #[cfg(target_os = "linux")] stack_walking: Option<&StackWalking>,
+) -> Vec<&'static str> {
+    if !should_print_perf_script_hint(perf_script, total) {
+        return Vec::new();
+    }
+
+    #[cfg(target_os = "linux")]
+    let should_suggest_fast_stacks = matches!(stack_walking, Some(StackWalking::Portable));
+    #[cfg(not(target_os = "linux"))]
+    let should_suggest_fast_stacks = false;
+
+    if !diagnostics_requested
+        && script_no_inline
+        && !should_suggest_fast_stacks
+        && perf_script < Duration::from_secs(5)
+    {
+        return Vec::new();
+    }
+
+    let mut hints = vec!["perf script dominates this run."];
+
+    if !script_no_inline {
+        hints.push("try --no-inline to reduce inline/source resolution cost.");
+    }
+
+    #[cfg(target_os = "linux")]
+    if should_suggest_fast_stacks {
+        hints.push("try --fast-stacks if the target was built with frame pointers.");
+    }
+
+    hints.push(
+        "a faster addr2line implementation or newer perf build may help when DWARF symbolization is slow.",
+    );
+    hints
+}
+
+fn maybe_print_perf_script_hint(
+    diagnostics_requested: bool,
+    perf_script: Duration,
+    total: Duration,
+    script_no_inline: bool,
+    #[cfg(target_os = "linux")] stack_walking: Option<&StackWalking>,
+) {
+    for message in perf_script_hint_messages(
+        diagnostics_requested,
+        perf_script,
+        total,
+        script_no_inline,
+        #[cfg(target_os = "linux")]
+        stack_walking,
+    ) {
+        eprintln!("hint: {message}");
+    }
+}
+
+fn finish_timing_output(
+    timings: bool,
+    perf_script: Duration,
+    total: Duration,
+    script_no_inline: bool,
+    #[cfg(target_os = "linux")] stack_walking: Option<&StackWalking>,
+) {
+    print_timing(timings, "total", total);
+    maybe_print_perf_script_hint(
+        timings,
+        perf_script,
+        total,
+        script_no_inline,
+        #[cfg(target_os = "linux")]
+        stack_walking,
+    );
+}
+
+#[cfg(target_os = "linux")]
+fn make_folder(skip_after: Vec<String>) -> Folder {
+    let mut collapse_options = CollapseOptions::default();
+    collapse_options.skip_after = skip_after;
+    Folder::from(collapse_options)
+}
+
+#[cfg(target_os = "macos")]
+fn make_folder() -> Folder {
+    Folder::default()
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn make_folder() -> Folder {
+    let collapse_options = CollapseOptions::default();
+    Folder::from(collapse_options)
+}
+
 #[cfg(target_os = "macos")]
 fn demangle_stream<R: BufRead, W: Write>(input: &mut R, output: &mut W) -> std::io::Result<()> {
     let mut reader = quick_xml::Reader::from_reader(input);
@@ -570,6 +751,98 @@ fn demangle_stream<R: BufRead, W: Write>(input: &mut R, output: &mut W) -> std::
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
+fn generate_flamegraph_streaming_linux(
+    perf_output: Option<PathBuf>,
+    sudo: Option<Option<&str>>,
+    opts: Options,
+) -> anyhow::Result<()> {
+    let total_start = Instant::now();
+    let mut perf_stream = arch::output_stream(perf_output, opts.script_no_inline, sudo)?;
+    let (collapsed_reader, collapsed_writer) = pipe()?;
+    let (demangled_reader, demangled_writer) = pipe()?;
+    let skip_after = opts.flamegraph_options.skip_after.clone();
+    let timings = opts.timings;
+    let stack_walking = opts.stack_walking();
+
+    let collapse_handle = thread::spawn(move || -> anyhow::Result<(Duration, Duration)> {
+        let collapse_start = Instant::now();
+        {
+            let perf_reader = BufReader::new(perf_stream.stdout());
+            let collapsed_writer = BufWriter::new(collapsed_writer);
+            let mut folder = make_folder(skip_after);
+            folder
+                .collapse(perf_reader, collapsed_writer)
+                .context("unable to collapse generated profile data")?;
+        }
+        let collapse_elapsed = collapse_start.elapsed();
+
+        let perf_wait_start = Instant::now();
+        perf_stream.wait()?;
+        Ok((collapse_elapsed, perf_wait_start.elapsed()))
+    });
+
+    let demangle_handle = thread::spawn(move || -> anyhow::Result<Duration> {
+        let demangle_start = Instant::now();
+        let mut collapsed_reader = BufReader::new(collapsed_reader);
+        let mut demangled_writer = BufWriter::new(demangled_writer);
+        demangle_stream(&mut collapsed_reader, &mut demangled_writer, false)
+            .context("unable to demangle collapsed stacks")?;
+        demangled_writer
+            .flush()
+            .context("unable to flush demangled stacks")?;
+        Ok(demangle_start.elapsed())
+    });
+
+    let flamegraph_filename = opts.output.clone();
+    println!("writing flamegraph to {:?}", flamegraph_filename);
+    let flamegraph_file = File::create(&flamegraph_filename)
+        .context("unable to create flamegraph.svg output file")?;
+    let flamegraph_writer = BufWriter::new(flamegraph_file);
+    let mut inferno_opts = opts.flamegraph_options.into_inferno();
+    let flamegraph_start = Instant::now();
+    let flamegraph_result = from_reader(
+        &mut inferno_opts,
+        BufReader::new(demangled_reader),
+        flamegraph_writer,
+    )
+    .context("unable to generate a flamegraph from the collapsed stack data");
+    let flamegraph_elapsed = flamegraph_start.elapsed();
+
+    let demangle_elapsed = demangle_handle
+        .join()
+        .map_err(|_| anyhow!("demangle thread panicked"))?;
+    let collapse_result = collapse_handle
+        .join()
+        .map_err(|_| anyhow!("collapse thread panicked"))?;
+
+    flamegraph_result?;
+    let _demangle_elapsed = demangle_elapsed?;
+    let (_collapse_elapsed, perf_script_elapsed) = collapse_result?;
+
+    let total_elapsed = total_start.elapsed();
+    if timings {
+        eprintln!("timing note: streamed stage timings overlap; only total is directly comparable");
+    }
+    let _ = flamegraph_elapsed;
+    finish_timing_output(
+        timings,
+        perf_script_elapsed,
+        total_elapsed,
+        opts.script_no_inline,
+        Some(&stack_walking),
+    );
+
+    if opts.open {
+        opener::open(&flamegraph_filename).context(format!(
+            "failed to open '{}'",
+            flamegraph_filename.display()
+        ))?;
+    }
+
+    Ok(())
+}
+
 pub fn generate_flamegraph_for_workload(workload: Workload, opts: Options) -> anyhow::Result<()> {
     // Handle SIGINT with an empty handler. This has the
     // implicit effect of allowing the signal to reach the
@@ -582,7 +855,8 @@ pub fn generate_flamegraph_for_workload(workload: Workload, opts: Options) -> an
         signal_hook::low_level::register(SIGINT, || {}).expect("cannot register signal handler")
     };
 
-    let sudo = opts.root.as_ref().map(|inner| inner.as_deref());
+    let root = opts.root.clone();
+    let sudo = root.as_ref().map(|inner| inner.as_deref());
 
     let perf_output = if let Workload::ReadPerf(perf_file) = workload {
         Some(perf_file)
@@ -601,7 +875,7 @@ pub fn generate_flamegraph_for_workload(workload: Workload, opts: Options) -> an
             #[cfg(target_os = "linux")]
             stack_walking,
             compression,
-            opts.custom_cmd,
+            opts.custom_cmd.clone(),
             opts.verbose,
             opts.ignore_status,
         )?
@@ -610,13 +884,30 @@ pub fn generate_flamegraph_for_workload(workload: Workload, opts: Options) -> an
     #[cfg(unix)]
     signal_hook::low_level::unregister(handler);
 
+    #[cfg(target_os = "linux")]
+    if opts.stream_processing {
+        return generate_flamegraph_streaming_linux(perf_output, sudo, opts);
+    }
+
+    #[cfg(target_os = "linux")]
+    let stack_walking = opts.stack_walking();
+
+    let total_start = Instant::now();
+    let perf_script_start = Instant::now();
     let output = arch::output(perf_output, opts.script_no_inline, sudo)?;
+    let perf_script_elapsed = perf_script_start.elapsed();
 
     #[cfg(target_os = "macos")]
     let perf_input = {
+        let demangle_start = Instant::now();
         let mut demangled_output = vec![];
         demangle_stream(&mut Cursor::new(output), &mut demangled_output)
             .context("unable to demangle")?;
+        print_timing(
+            opts.timings,
+            "demangle_perf_script",
+            demangle_start.elapsed(),
+        );
         demangled_output
     };
 
@@ -630,26 +921,22 @@ pub fn generate_flamegraph_for_workload(workload: Workload, opts: Options) -> an
     let collapsed_writer = BufWriter::new(&mut collapsed);
 
     #[cfg(target_os = "linux")]
-    let mut folder = {
-        let mut collapse_options = CollapseOptions::default();
-        collapse_options.skip_after = opts.flamegraph_options.skip_after.clone();
-        Folder::from(collapse_options)
-    };
+    let mut folder = make_folder(opts.flamegraph_options.skip_after.clone());
 
-    #[cfg(target_os = "macos")]
-    let mut folder = Folder::default();
+    #[cfg(any(
+        target_os = "macos",
+        not(any(target_os = "linux", target_os = "macos"))
+    ))]
+    let mut folder = make_folder();
 
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    let mut folder = {
-        let collapse_options = CollapseOptions::default();
-        Folder::from(collapse_options)
-    };
-
+    let collapse_start = Instant::now();
     folder
         .collapse(perf_reader, collapsed_writer)
         .context("unable to collapse generated profile data")?;
+    let collapse_elapsed = collapse_start.elapsed();
 
     if let Some(command) = opts.post_process {
+        let post_process_start = Instant::now();
         let command_vec = shlex::split(&command)
             .ok_or_else(|| anyhow!("unable to parse post-process command"))?;
 
@@ -693,13 +980,16 @@ pub fn generate_flamegraph_for_workload(workload: Workload, opts: Options) -> an
         );
 
         collapsed = thread_handle.join().unwrap()?;
+        print_timing(opts.timings, "post_process", post_process_start.elapsed());
     }
 
     #[cfg(not(target_os = "macos"))]
     let collapsed = {
+        let demangle_start = Instant::now();
         let mut demangled = vec![];
         demangle_stream(&mut Cursor::new(collapsed), &mut demangled, false)
             .context("unable to demangle collapsed stacks")?;
+        print_timing(opts.timings, "demangle_collapsed", demangle_start.elapsed());
         demangled
     };
 
@@ -713,8 +1003,30 @@ pub fn generate_flamegraph_for_workload(workload: Workload, opts: Options) -> an
     let flamegraph_writer = BufWriter::new(flamegraph_file);
 
     let mut inferno_opts = opts.flamegraph_options.into_inferno();
+    let flamegraph_start = Instant::now();
     from_reader(&mut inferno_opts, collapsed_reader, flamegraph_writer)
         .context("unable to generate a flamegraph from the collapsed stack data")?;
+    let flamegraph_elapsed = flamegraph_start.elapsed();
+
+    print_timing(opts.timings, "perf_script", perf_script_elapsed);
+    print_timing(opts.timings, "collapse", collapse_elapsed);
+    print_timing(opts.timings, "flamegraph_svg", flamegraph_elapsed);
+    let total_elapsed = total_start.elapsed();
+    #[cfg(target_os = "linux")]
+    finish_timing_output(
+        opts.timings,
+        perf_script_elapsed,
+        total_elapsed,
+        opts.script_no_inline,
+        Some(&stack_walking),
+    );
+    #[cfg(not(target_os = "linux"))]
+    finish_timing_output(
+        opts.timings,
+        perf_script_elapsed,
+        total_elapsed,
+        opts.script_no_inline,
+    );
 
     if opts.open {
         opener::open(&flamegraph_filename).context(format!(
@@ -731,6 +1043,10 @@ pub struct Options {
     /// Print extra output to help debug problems
     #[clap(short, long)]
     pub verbose: bool,
+
+    /// Print stage timings to stderr
+    #[clap(long)]
+    timings: bool,
 
     /// Output file
     #[clap(short, long, default_value = "flamegraph.svg")]
@@ -772,6 +1088,11 @@ pub struct Options {
     /// Disable inlining for perf script because of performance issues
     #[clap(long = "no-inline")]
     script_no_inline: bool,
+
+    /// Stream perf script data through collapse and flamegraph generation instead of buffering it in memory. Linux only.
+    #[cfg(target_os = "linux")]
+    #[clap(long, conflicts_with = "post_process")]
+    stream_processing: bool,
 
     /// Run a command to process the folded stacks, taking the input from stdin and outputting to
     /// stdout.
@@ -890,7 +1211,9 @@ impl FlamegraphOptions {
 
 #[cfg(test)]
 mod tests {
-    use clap::Parser;
+    use std::time::Duration;
+
+    use clap::{CommandFactory, Parser};
 
     use super::*;
 
@@ -905,6 +1228,20 @@ mod tests {
             .chain(args.iter().copied())
             .collect();
         TestCli::parse_from(argv).opts
+    }
+
+    fn try_parse_opts(args: &[&str]) -> Result<Options, clap::Error> {
+        let argv: Vec<&str> = std::iter::once("flamegraph")
+            .chain(args.iter().copied())
+            .collect();
+        TestCli::try_parse_from(argv).map(|cli| cli.opts)
+    }
+
+    fn render_help() -> String {
+        let mut command = TestCli::command();
+        let mut output = Vec::new();
+        command.write_long_help(&mut output).unwrap();
+        String::from_utf8(output).unwrap()
     }
 
     #[cfg(target_os = "linux")]
@@ -944,6 +1281,12 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn lbr_maps_to_perf_call_graph_mode() {
+        assert_eq!(StackWalking::Lbr.perf_record_arg(), "lbr");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn fast_stacks_conflicts_with_custom_cmd() {
         let opts = parse_opts(&["--fast-stacks", "--cmd", "record -g"]);
         let err = opts.check().unwrap_err().to_string();
@@ -956,5 +1299,144 @@ mod tests {
         let opts = parse_opts(&["--fast-stacks=lbr", "--cmd", "record -g"]);
         let err = opts.check().unwrap_err().to_string();
         assert!(err.contains("custom command"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn stream_processing_defaults_to_disabled() {
+        let opts = parse_opts(&[]);
+        assert!(!opts.stream_processing);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn stream_processing_can_be_enabled() {
+        let opts = parse_opts(&["--stream-processing"]);
+        assert!(opts.stream_processing);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn stream_processing_conflicts_with_post_process() {
+        let err = try_parse_opts(&["--stream-processing", "--post-process", "cat"])
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("--stream-processing"));
+        assert!(err.contains("--post-process"));
+    }
+
+    #[test]
+    fn timings_defaults_to_disabled() {
+        let opts = parse_opts(&[]);
+        assert!(!opts.timings);
+    }
+
+    #[test]
+    fn timings_can_be_enabled() {
+        let opts = parse_opts(&["--timings"]);
+        assert!(opts.timings);
+    }
+
+    #[test]
+    fn help_mentions_timings_flag() {
+        let help = render_help();
+        assert!(help.contains("--timings"));
+        assert!(help.contains("Print stage timings to stderr"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn help_mentions_fast_stacks_flag_and_values() {
+        let help = render_help();
+        assert!(help.contains("--fast-stacks"));
+        assert!(help.contains("frame_pointers"));
+        assert!(help.contains("lbr"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn help_mentions_stream_processing_flag() {
+        let help = render_help();
+        assert!(help.contains("--stream-processing"));
+        assert!(help.contains("instead of buffering it in memory"));
+    }
+
+    #[test]
+    fn perf_script_hint_triggers_for_dominant_runs() {
+        assert!(should_print_perf_script_hint(
+            Duration::from_secs_f64(8.0),
+            Duration::from_secs_f64(10.0)
+        ));
+    }
+
+    #[test]
+    fn perf_script_hint_does_not_trigger_for_small_or_non_dominant_runs() {
+        assert!(!should_print_perf_script_hint(
+            Duration::from_millis(400),
+            Duration::from_secs_f64(10.0)
+        ));
+        assert!(!should_print_perf_script_hint(
+            Duration::from_secs_f64(2.0),
+            Duration::from_secs_f64(10.0)
+        ));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn perf_script_hint_messages_include_fast_stacks_for_portable_mode() {
+        let hints = perf_script_hint_messages(
+            true,
+            Duration::from_secs_f64(8.0),
+            Duration::from_secs_f64(10.0),
+            false,
+            Some(&StackWalking::Portable),
+        );
+        assert!(hints
+            .iter()
+            .any(|msg| msg.contains("perf script dominates")));
+        assert!(hints.iter().any(|msg| msg.contains("--no-inline")));
+        assert!(hints.iter().any(|msg| msg.contains("--fast-stacks")));
+        assert!(hints.iter().any(|msg| msg.contains("addr2line")));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn perf_script_hint_messages_skip_fast_stacks_for_non_portable_mode() {
+        let hints = perf_script_hint_messages(
+            true,
+            Duration::from_secs_f64(8.0),
+            Duration::from_secs_f64(10.0),
+            false,
+            Some(&StackWalking::FramePointers),
+        );
+        assert!(!hints.iter().any(|msg| msg.contains("--fast-stacks")));
+        assert!(hints.iter().any(|msg| msg.contains("--no-inline")));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn perf_script_hint_messages_skip_no_inline_when_already_enabled() {
+        let hints = perf_script_hint_messages(
+            true,
+            Duration::from_secs_f64(8.0),
+            Duration::from_secs_f64(10.0),
+            true,
+            Some(&StackWalking::Portable),
+        );
+        assert!(!hints.iter().any(|msg| msg.contains("--no-inline")));
+        assert!(hints.iter().any(|msg| msg.contains("--fast-stacks")));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn perf_script_hint_messages_stay_quiet_for_non_diagnostic_small_fast_stack_run() {
+        let hints = perf_script_hint_messages(
+            false,
+            Duration::from_secs_f64(4.0),
+            Duration::from_secs_f64(5.0),
+            true,
+            Some(&StackWalking::FramePointers),
+        );
+        assert!(hints.is_empty());
     }
 }
