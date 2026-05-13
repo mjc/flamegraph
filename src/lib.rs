@@ -42,6 +42,35 @@ pub enum Workload {
 }
 
 #[cfg(target_os = "linux")]
+#[derive(Clone, Debug, clap::ValueEnum)]
+#[clap(rename_all = "snake_case")]
+enum StackWalking {
+    Portable,
+    FramePointers,
+    Lbr,
+}
+
+#[cfg(target_os = "linux")]
+impl StackWalking {
+    fn perf_record_arg(&self) -> &'static str {
+        match self {
+            Self::Portable => "dwarf,64000",
+            Self::FramePointers => "fp",
+            Self::Lbr => "lbr",
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Clone, Debug, clap::ValueEnum)]
+#[clap(rename_all = "snake_case")]
+enum FastStacksMode {
+    #[value(alias = "fp")]
+    FramePointers,
+    Lbr,
+}
+
+#[cfg(target_os = "linux")]
 mod arch {
     use std::fmt::Write;
     use std::time::Duration;
@@ -57,6 +86,7 @@ mod arch {
         workload: Workload,
         sudo: Option<Option<&str>>,
         freq: u32,
+        stack_walking: StackWalking,
         compress_level: Option<u8>,
         custom_cmd: Option<String>,
         verbose: bool,
@@ -80,7 +110,10 @@ mod arch {
         let mut command = sudo_command(&perf, sudo);
 
         let args = custom_cmd.unwrap_or_else(|| {
-            let mut args = format!("record -F {freq} --call-graph dwarf,64000 -g");
+            let mut args = format!(
+                "record -F {freq} --call-graph {} -g",
+                stack_walking.perf_record_arg()
+            );
             if let Some(z) = compress_level {
                 _ = write!(args, " -z={z}");
             }
@@ -555,6 +588,8 @@ pub fn generate_flamegraph_for_workload(workload: Workload, opts: Options) -> an
         Some(perf_file)
     } else {
         #[cfg(target_os = "linux")]
+        let stack_walking = opts.stack_walking();
+        #[cfg(target_os = "linux")]
         let compression = opts.compression_level;
         #[cfg(not(target_os = "linux"))]
         let compression = None;
@@ -563,6 +598,8 @@ pub fn generate_flamegraph_for_workload(workload: Workload, opts: Options) -> an
             workload,
             sudo,
             opts.frequency(),
+            #[cfg(target_os = "linux")]
+            stack_walking,
             compression,
             opts.custom_cmd,
             opts.verbose,
@@ -575,16 +612,18 @@ pub fn generate_flamegraph_for_workload(workload: Workload, opts: Options) -> an
 
     let output = arch::output(perf_output, opts.script_no_inline, sudo)?;
 
-    let mut demangled_output = vec![];
+    #[cfg(target_os = "macos")]
+    let perf_input = {
+        let mut demangled_output = vec![];
+        demangle_stream(&mut Cursor::new(output), &mut demangled_output)
+            .context("unable to demangle")?;
+        demangled_output
+    };
 
     #[cfg(not(target_os = "macos"))]
-    let demangle_result = demangle_stream(&mut Cursor::new(output), &mut demangled_output, false);
-    #[cfg(target_os = "macos")]
-    let demangle_result = demangle_stream(&mut Cursor::new(output), &mut demangled_output);
+    let perf_input = output;
 
-    demangle_result.context("unable to demangle")?;
-
-    let perf_reader = BufReader::new(&*demangled_output);
+    let perf_reader = BufReader::new(&*perf_input);
 
     let mut collapsed = vec![];
 
@@ -656,6 +695,14 @@ pub fn generate_flamegraph_for_workload(workload: Workload, opts: Options) -> an
         collapsed = thread_handle.join().unwrap()?;
     }
 
+    #[cfg(not(target_os = "macos"))]
+    let collapsed = {
+        let mut demangled = vec![];
+        demangle_stream(&mut Cursor::new(collapsed), &mut demangled, false)
+            .context("unable to demangle collapsed stacks")?;
+        demangled
+    };
+
     let collapsed_reader = BufReader::new(&*collapsed);
 
     let flamegraph_filename = opts.output;
@@ -701,6 +748,11 @@ pub struct Options {
     #[clap(short = 'F', long = "freq")]
     frequency: Option<u32>,
 
+    /// Use faster stack walking on Linux. Defaults to frame pointers; accepts `lbr` for advanced use.
+    #[cfg(target_os = "linux")]
+    #[clap(long, num_args = 0..=1, default_missing_value = "frame_pointers", value_enum)]
+    fast_stacks: Option<FastStacksMode>,
+
     /// Produce compressed trace using the specified level. perf only.
     #[cfg(target_os = "linux")]
     #[clap(short = 'z', long, num_args=0..=1, default_missing_value = "1")]
@@ -731,16 +783,33 @@ impl Options {
     pub fn check(&self) -> anyhow::Result<()> {
         // Manually checking conflict because structopts `conflicts_with` leads
         // to a panic in completion generation for zsh at the moment (see #158)
-        match self.frequency.is_some() && self.custom_cmd.is_some() {
-            true => Err(anyhow!(
+        if self.frequency.is_some() && self.custom_cmd.is_some() {
+            return Err(anyhow!(
                 "Cannot pass both a custom command and a frequency."
-            )),
-            false => Ok(()),
+            ));
         }
+
+        #[cfg(target_os = "linux")]
+        if !matches!(self.stack_walking(), StackWalking::Portable) && self.custom_cmd.is_some() {
+            return Err(anyhow!(
+                "Cannot pass both a custom command and a non-default stack walking mode."
+            ));
+        }
+
+        Ok(())
     }
 
     pub fn frequency(&self) -> u32 {
         self.frequency.unwrap_or(997)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn stack_walking(&self) -> StackWalking {
+        match self.fast_stacks.clone() {
+            Some(FastStacksMode::FramePointers) => StackWalking::FramePointers,
+            Some(FastStacksMode::Lbr) => StackWalking::Lbr,
+            None => StackWalking::Portable,
+        }
     }
 }
 
@@ -816,5 +885,76 @@ impl FlamegraphOptions {
         options.flame_chart = self.flame_chart;
 
         options
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::Parser;
+
+    use super::*;
+
+    #[derive(Debug, Parser)]
+    struct TestCli {
+        #[clap(flatten)]
+        opts: Options,
+    }
+
+    fn parse_opts(args: &[&str]) -> Options {
+        let argv: Vec<&str> = std::iter::once("flamegraph")
+            .chain(args.iter().copied())
+            .collect();
+        TestCli::parse_from(argv).opts
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn fast_stacks_defaults_to_portable() {
+        let opts = parse_opts(&[]);
+        assert!(matches!(opts.stack_walking(), StackWalking::Portable));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn bare_fast_stacks_enables_frame_pointers() {
+        let opts = parse_opts(&["--fast-stacks"]);
+        assert!(matches!(opts.stack_walking(), StackWalking::FramePointers));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn fast_stacks_accepts_explicit_frame_pointer_mode() {
+        let opts = parse_opts(&["--fast-stacks=frame_pointers"]);
+        assert!(matches!(opts.stack_walking(), StackWalking::FramePointers));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn fast_stacks_accepts_frame_pointer_alias() {
+        let opts = parse_opts(&["--fast-stacks=fp"]);
+        assert!(matches!(opts.stack_walking(), StackWalking::FramePointers));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn fast_stacks_accepts_lbr_mode() {
+        let opts = parse_opts(&["--fast-stacks=lbr"]);
+        assert!(matches!(opts.stack_walking(), StackWalking::Lbr));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn fast_stacks_conflicts_with_custom_cmd() {
+        let opts = parse_opts(&["--fast-stacks", "--cmd", "record -g"]);
+        let err = opts.check().unwrap_err().to_string();
+        assert!(err.contains("custom command"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn lbr_conflicts_with_custom_cmd() {
+        let opts = parse_opts(&["--fast-stacks=lbr", "--cmd", "record -g"]);
+        let err = opts.check().unwrap_err().to_string();
+        assert!(err.contains("custom command"));
     }
 }
